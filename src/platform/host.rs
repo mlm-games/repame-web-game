@@ -1,0 +1,458 @@
+//! Runs the sim's platform requests through the Playgama bridge, or an
+//! offline stand-in with the same break timings when there is no portal.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use std::marker::PhantomData;
+
+use bevy_ecs::component::Mutable;
+use bevy_ecs::prelude::{Resource, World};
+#[cfg(feature = "playgama")]
+use playgama_bridge::{Backend, Bridge, ErrorCode, InterstitialState, RewardedState};
+
+use super::{BreakKind, Platform, PlatformMessage, PlatformRequest};
+
+/// The save resource the host syncs to the platform cloud. Games implement
+/// it for their save type; offline-only hosts use [`NoSave`] and never sync.
+pub trait CloudSave: Resource<Mutability = Mutable> {
+    fn cloud_key() -> &'static str;
+    fn is_cloud_dirty(&self) -> bool;
+    fn set_cloud_dirty(&mut self, dirty: bool);
+    fn cloud_data(&self) -> serde_json::Value;
+    fn apply_cloud(&mut self, cloud: &serde_json::Value);
+}
+
+/// The save type for hosts that never sync: offline-only games.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
+pub struct NoSave;
+
+impl CloudSave for NoSave {
+    fn cloud_key() -> &'static str {
+        ""
+    }
+    fn is_cloud_dirty(&self) -> bool {
+        false
+    }
+    fn set_cloud_dirty(&mut self, _dirty: bool) {}
+    fn cloud_data(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    fn apply_cloud(&mut self, _cloud: &serde_json::Value) {}
+}
+
+pub const UNSUPPORTED_BREAK_DELAY: f32 = 0.1;
+
+#[cfg(feature = "playgama")]
+enum PlatformEvent {
+    AudioEnabled(bool),
+    HostPaused(bool),
+    AdOpened(BreakKind),
+    AdClosed(BreakKind),
+    AdFailed(BreakKind),
+    RewardGranted,
+}
+
+#[cfg(feature = "playgama")]
+#[derive(Default)]
+struct Inbox {
+    events: Vec<PlatformEvent>,
+    cloud: Option<serde_json::Value>,
+}
+
+enum Host {
+    Offline,
+    #[cfg(feature = "playgama")]
+    Web(Rc<Bridge>, Rc<RefCell<Inbox>>),
+}
+
+pub struct PlatformHost<S: CloudSave = NoSave> {
+    host: Host,
+    _save: PhantomData<fn() -> S>,
+    unsupported_break: f32,
+    audio_enabled: bool,
+    ad_open: bool,
+    host_paused: bool,
+    announce_ready: bool,
+    cloud_retry: Rc<Cell<bool>>,
+}
+
+impl<S: CloudSave> Default for PlatformHost<S> {
+    fn default() -> Self {
+        Self::offline()
+    }
+}
+
+impl<S: CloudSave> PlatformHost<S> {
+    pub fn offline() -> Self {
+        Self {
+            host: Host::Offline,
+            _save: PhantomData,
+            unsupported_break: 0.0,
+            audio_enabled: true,
+            ad_open: false,
+            host_paused: false,
+            announce_ready: false,
+            cloud_retry: Rc::new(Cell::new(false)),
+        }
+    }
+
+    #[cfg(feature = "playgama")]
+    pub fn web(bridge: Bridge) -> Self {
+        if bridge.backend() != Backend::Web {
+            return Self::offline();
+        }
+        let audio_enabled = bridge.platform.is_audio_enabled();
+        let ad_open = bridge.advertisement.interstitial_state() == Some(InterstitialState::Opened)
+            || bridge.advertisement.rewarded_state() == Some(RewardedState::Opened);
+        let bridge = Rc::new(bridge);
+        let inbox = Rc::new(RefCell::new(Inbox::default()));
+        Self::listen(&bridge, &inbox);
+        log::info!("repame-web-game: platform {}", bridge_label(&bridge));
+        Self {
+            host: Host::Web(bridge, inbox),
+            _save: PhantomData,
+            unsupported_break: 0.0,
+            audio_enabled,
+            ad_open,
+            host_paused: false,
+            announce_ready: false,
+            cloud_retry: Rc::new(Cell::new(false)),
+        }
+    }
+
+    pub fn silenced(&self) -> bool {
+        self.ad_open || !self.audio_enabled || self.host_paused || is_backgrounded()
+    }
+
+    pub fn suspends_gameplay(&self) -> bool {
+        self.ad_open || self.host_paused || is_backgrounded()
+    }
+
+    pub fn update(&mut self, world: &mut World, dt: f32, frame_ready: bool) {
+        #[cfg(feature = "playgama")]
+        self.apply_events(world);
+        if self.ad_open
+            && world
+                .get_resource::<Platform>()
+                .and_then(Platform::pending)
+                .is_none()
+        {
+            self.ad_open = false;
+        }
+        self.run_requests(world, frame_ready);
+        if self.unsupported_break > 0.0 {
+            self.unsupported_break -= dt;
+            if self.unsupported_break <= 0.0 {
+                self.unsupported_break = 0.0;
+                world.resource_mut::<Platform>().break_finished();
+            }
+        }
+        #[cfg(feature = "playgama")]
+        self.sync_cloud(world);
+    }
+
+    #[cfg(feature = "playgama")]
+    fn listen(bridge: &Rc<Bridge>, inbox: &Rc<RefCell<Inbox>>) {
+        let push = Rc::clone(inbox);
+        bridge
+            .platform
+            .audio_state_changed()
+            .connect(move |enabled| {
+                push.borrow_mut()
+                    .events
+                    .push(PlatformEvent::AudioEnabled(enabled));
+            });
+        let push = Rc::clone(inbox);
+        bridge
+            .platform
+            .pause_state_changed()
+            .connect(move |paused| {
+                push.borrow_mut()
+                    .events
+                    .push(PlatformEvent::HostPaused(paused));
+            });
+        let push = Rc::clone(inbox);
+        bridge
+            .advertisement
+            .interstitial_state_changed()
+            .connect(move |state| {
+                let event = match state {
+                    Some(InterstitialState::Opened) => {
+                        Some(PlatformEvent::AdOpened(BreakKind::Interstitial))
+                    }
+                    Some(InterstitialState::Closed | InterstitialState::Failed) => {
+                        Some(PlatformEvent::AdClosed(BreakKind::Interstitial))
+                    }
+                    _ => None,
+                };
+                push.borrow_mut().events.extend(event);
+            });
+        let push = Rc::clone(inbox);
+        bridge
+            .advertisement
+            .rewarded_state_changed()
+            .connect(move |state| {
+                let event = match state {
+                    Some(RewardedState::Opened) => {
+                        Some(PlatformEvent::AdOpened(BreakKind::Rewarded))
+                    }
+                    Some(RewardedState::Rewarded) => Some(PlatformEvent::RewardGranted),
+                    Some(RewardedState::Closed) => {
+                        Some(PlatformEvent::AdClosed(BreakKind::Rewarded))
+                    }
+                    Some(RewardedState::Failed) => {
+                        Some(PlatformEvent::AdFailed(BreakKind::Rewarded))
+                    }
+                    Some(RewardedState::Loading) | None => None,
+                };
+                push.borrow_mut().events.extend(event);
+            });
+        let push = Rc::clone(inbox);
+        playgama_bridge::get_json::<serde_json::Value>(
+            bridge.storage.as_ref(),
+            S::cloud_key(),
+            move |cloud: playgama_bridge::BridgeResult<Option<serde_json::Value>>| {
+                push.borrow_mut().cloud = cloud.ok().flatten();
+            },
+        );
+    }
+
+    #[cfg(feature = "playgama")]
+    fn apply_events(&mut self, world: &mut World) {
+        let Host::Web(_, inbox) = &self.host else {
+            return;
+        };
+        let events = std::mem::take(&mut inbox.borrow_mut().events);
+        let running = world.get_resource::<Platform>().and_then(Platform::pending);
+        for event in events {
+            self.apply_event(world, running, event);
+        }
+    }
+
+    #[cfg(feature = "playgama")]
+    fn apply_event(&mut self, world: &mut World, running: Option<BreakKind>, event: PlatformEvent) {
+        match event {
+            PlatformEvent::AudioEnabled(enabled) => self.audio_enabled = enabled,
+            PlatformEvent::HostPaused(paused) => self.host_paused = paused,
+            PlatformEvent::AdOpened(kind) if running == Some(kind) => self.ad_open = true,
+            PlatformEvent::AdClosed(BreakKind::Rewarded)
+                if running == Some(BreakKind::Rewarded) =>
+            {
+                self.finish_break(world);
+            }
+            PlatformEvent::AdClosed(kind) if running == Some(kind) => self.finish_break(world),
+            PlatformEvent::AdFailed(kind) if running == Some(kind) => self.finish_break(world),
+            PlatformEvent::RewardGranted if running == Some(BreakKind::Rewarded) => {
+                world.resource_mut::<Platform>().note_reward_granted();
+                self.finish_break(world);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_break(&mut self, world: &mut World) {
+        self.ad_open = false;
+        world.resource_mut::<Platform>().break_finished();
+    }
+
+    fn run_requests(&mut self, world: &mut World, frame_ready: bool) {
+        let requests = world.resource_mut::<Platform>().take_requests();
+        for request in requests {
+            if matches!(
+                request,
+                PlatformRequest::SendMessage(PlatformMessage::GameReady)
+            ) && !frame_ready
+            {
+                self.announce_ready = true;
+                continue;
+            }
+            match &self.host {
+                #[cfg(feature = "playgama")]
+                Host::Web(bridge, _) => match request {
+                    PlatformRequest::SendMessage(message) => {
+                        bridge.platform.send_message(wire(message));
+                    }
+                    PlatformRequest::ShowInterstitial { placement } => {
+                        if bridge.advertisement.is_interstitial_supported() {
+                            bridge.advertisement.show_interstitial(Some(&placement));
+                        } else {
+                            self.unsupported_break = UNSUPPORTED_BREAK_DELAY;
+                        }
+                    }
+                    PlatformRequest::ShowRewarded { placement } => {
+                        if bridge.advertisement.is_rewarded_supported() {
+                            bridge.advertisement.show_rewarded(Some(&placement));
+                        } else {
+                            world.resource_mut::<Platform>().note_reward_granted();
+                            self.unsupported_break = UNSUPPORTED_BREAK_DELAY;
+                        }
+                    }
+                },
+                Host::Offline => match request {
+                    PlatformRequest::SendMessage(_) => {}
+                    PlatformRequest::ShowInterstitial { .. } => {
+                        self.unsupported_break = UNSUPPORTED_BREAK_DELAY;
+                    }
+                    PlatformRequest::ShowRewarded { .. } => {
+                        world.resource_mut::<Platform>().note_reward_granted();
+                        self.unsupported_break = UNSUPPORTED_BREAK_DELAY;
+                    }
+                },
+            }
+        }
+        if self.announce_ready && frame_ready {
+            self.announce_ready = false;
+            #[cfg(feature = "playgama")]
+            if let Host::Web(bridge, _) = &self.host {
+                bridge
+                    .platform
+                    .send_message(playgama_bridge::PlatformMessage::GameReady);
+            }
+        }
+    }
+
+    #[cfg(feature = "playgama")]
+    fn sync_cloud(&mut self, world: &mut World) {
+        let Host::Web(bridge, inbox) = &self.host else {
+            return;
+        };
+        let cloud = inbox.borrow_mut().cloud.take();
+        if let Some(cloud) = cloud
+            && let Some(mut save) = world.get_resource_mut::<S>()
+        {
+            save.apply_cloud(&cloud);
+        }
+        if self.cloud_retry.get() {
+            if let Some(mut save) = world.get_resource_mut::<S>() {
+                save.set_cloud_dirty(true);
+            }
+            self.cloud_retry.set(false);
+        }
+        let data = {
+            let Some(mut save) = world.get_resource_mut::<S>() else {
+                return;
+            };
+            if !save.is_cloud_dirty() {
+                return;
+            }
+            save.set_cloud_dirty(false);
+            save.cloud_data()
+        };
+        let retry = Rc::clone(&self.cloud_retry);
+        playgama_bridge::set_json(
+            bridge.storage.as_ref(),
+            S::cloud_key(),
+            &data,
+            move |outcome: playgama_bridge::BridgeResult<()>| {
+                if outcome.is_ok() {
+                    return;
+                }
+                let code = outcome.err().and_then(|e| e.code());
+                if matches!(code, Some(ErrorCode::StorageQuotaExceeded)) {
+                    log::warn!("repame-web-game: the cloud is full; local save stands");
+                    return;
+                }
+                log::warn!("repame-web-game: the cloud refused the save");
+                retry.set(true);
+            },
+        );
+    }
+}
+
+pub fn watch_foreground() {
+    use repose_platform::AppLifecycle;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        repose_platform::add_lifecycle_listener(Box::new(|state| {
+            BACKGROUNDED.store(state == AppLifecycle::Background, Ordering::Relaxed);
+        }));
+    });
+}
+
+static BACKGROUNDED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_backgrounded() -> bool {
+    BACKGROUNDED.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "playgama")]
+fn bridge_label(bridge: &Bridge) -> String {
+    let id = bridge
+        .platform
+        .id()
+        .unwrap_or_else(|| "unknown".to_string());
+    let language = bridge
+        .platform
+        .language()
+        .map_or_else(String::new, |language| format!(" [{language}]"));
+    format!("playgama {id}{language}")
+}
+
+#[cfg(feature = "playgama")]
+fn wire(message: PlatformMessage) -> playgama_bridge::PlatformMessage {
+    match message {
+        PlatformMessage::GameReady => playgama_bridge::PlatformMessage::GameReady,
+        PlatformMessage::GameplayStarted => playgama_bridge::PlatformMessage::GameplayStarted,
+        PlatformMessage::GameplayStopped => playgama_bridge::PlatformMessage::GameplayStopped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn world() -> World {
+        let mut w = World::new();
+        w.insert_resource(Platform::default());
+        w
+    }
+
+    #[test]
+    fn an_offline_break_finishes_after_the_delay() {
+        let mut w = world();
+        let mut host = PlatformHost::<NoSave>::offline();
+        w.resource_mut::<Platform>().commercial_break("game_over");
+        host.update(&mut w, UNSUPPORTED_BREAK_DELAY * 0.5, true);
+        assert_eq!(
+            w.get_resource::<Platform>().and_then(Platform::pending),
+            Some(BreakKind::Interstitial),
+            "still open"
+        );
+        host.update(&mut w, UNSUPPORTED_BREAK_DELAY, true);
+        assert_eq!(
+            w.get_resource::<Platform>().and_then(Platform::pending),
+            None
+        );
+        assert!(!w.resource::<Platform>().ad_in_progress);
+    }
+
+    #[test]
+    fn an_offline_rewarded_break_always_pays_out() {
+        let mut w = world();
+        let mut host = PlatformHost::<NoSave>::offline();
+        assert!(w.resource_mut::<Platform>().rewarded_break("revive"));
+        host.update(&mut w, 0.0, true);
+        assert!(w.resource::<Platform>().reward_granted());
+        host.update(&mut w, UNSUPPORTED_BREAK_DELAY, true);
+        assert_eq!(
+            w.get_resource::<Platform>().and_then(Platform::pending),
+            None
+        );
+    }
+
+    #[test]
+    fn game_ready_waits_for_the_first_playable_frame() {
+        let mut w = world();
+        let mut host = PlatformHost::<NoSave>::offline();
+        w.resource_mut::<Platform>().loading_finished();
+        host.update(&mut w, 0.0, false);
+        assert!(host.announce_ready);
+        host.update(&mut w, 0.0, false);
+        assert!(host.announce_ready, "still waiting");
+        host.update(&mut w, 0.0, true);
+        assert!(!host.announce_ready);
+    }
+}
