@@ -157,11 +157,16 @@ const ICON_GLYPH: f32 = 26.0;
 pub const MATERIAL_SYMBOLS: &str = "Material Symbols Outlined";
 
 pub fn icon(theme: &Theme, name: &str, size: f32, s: f32) -> View {
+    icon_with(theme, name, size, s, theme.ink)
+}
+
+pub fn icon_with(theme: &Theme, name: &str, size: f32, s: f32, fill: Color) -> View {
+    let _ = theme;
     repose_ui::Text(name.to_string())
         .size(Sp(size * s))
         .text_align(TextAlign::Center)
         .font_family(MATERIAL_SYMBOLS)
-        .color(theme.ink)
+        .color(fill)
         .single_line()
         .overflow_visible()
         .modifier(Modifier::new())
