@@ -2,7 +2,7 @@
 
 [package]
 name = "repame-web-game"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.98"
 description = "The shared shell for repame web-portal games: platform ads/cloud host, UI styling, joystick, synth SFX"
